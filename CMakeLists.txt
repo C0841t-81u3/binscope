@@ -7,15 +7,25 @@ if(NOT CMAKE_BUILD_TYPE)
     set(CMAKE_BUILD_TYPE Release)
 endif()
 
-# --- Working CLI target -----------------------------------------------------
+# --- Core static library ----------------------------------------------------
+add_library(binscope_core STATIC src/analyzer.cpp)
+target_include_directories(binscope_core PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
+target_compile_options(binscope_core PRIVATE -Wall -Wextra)
+
+# --- CLI target -------------------------------------------------------------
 add_executable(binscope src/main.cpp)
 target_compile_options(binscope PRIVATE -Wall -Wextra)
+target_link_libraries(binscope PRIVATE binscope_core)
 
-# --- GUI frontend (Dear ImGui) — not yet implemented ------------------------
-# Build with: cmake -DBUILD_GUI=ON ..
-# This pulls in Dear ImGui so the GUI target has somewhere to grow from; the
-# CLI above is fully functional on its own and does not need this.
-option(BUILD_GUI "Fetch Dear ImGui and prepare the GUI frontend target" OFF)
+# --- Tests ------------------------------------------------------------------
+enable_testing()
+add_executable(binscope_tests tests/test_binscope.cpp)
+target_compile_options(binscope_tests PRIVATE -Wall -Wextra)
+target_link_libraries(binscope_tests PRIVATE binscope_core)
+add_test(NAME binscope_tests COMMAND binscope_tests)
+
+# --- GUI frontend (Dear ImGui + GLFW + OpenGL3) -----------------------------
+option(BUILD_GUI "Build the Dear ImGui GUI frontend (binscope-gui)" OFF)
 
 if(BUILD_GUI)
     include(FetchContent)
@@ -26,13 +36,22 @@ if(BUILD_GUI)
     )
     FetchContent_MakeAvailable(imgui)
 
-    find_package(glfw3 QUIET)
-    if(NOT glfw3_FOUND)
-        message(WARNING "glfw3 not found — install libglfw3-dev to build the GUI target. "
-                         "Dear ImGui sources were still fetched to ${imgui_SOURCE_DIR}.")
-    endif()
+    find_package(glfw3 REQUIRED)
+    find_package(OpenGL REQUIRED)
 
-    message(STATUS "Dear ImGui fetched at ${imgui_SOURCE_DIR}.")
-    message(STATUS "TODO: add a binscope-gui target (src/gui_main.cpp) backed by GLFW + OpenGL3,")
-    message(STATUS "      reusing the ELF/PE parsing logic in src/main.cpp as a library.")
+    add_executable(binscope-gui
+        src/gui_main.cpp
+        ${imgui_SOURCE_DIR}/imgui.cpp
+        ${imgui_SOURCE_DIR}/imgui_draw.cpp
+        ${imgui_SOURCE_DIR}/imgui_tables.cpp
+        ${imgui_SOURCE_DIR}/imgui_widgets.cpp
+        ${imgui_SOURCE_DIR}/backends/imgui_impl_glfw.cpp
+        ${imgui_SOURCE_DIR}/backends/imgui_impl_opengl3.cpp
+    )
+    target_include_directories(binscope-gui PRIVATE
+        ${imgui_SOURCE_DIR}
+        ${imgui_SOURCE_DIR}/backends
+    )
+    target_compile_options(binscope-gui PRIVATE -Wall -Wextra)
+    target_link_libraries(binscope-gui PRIVATE binscope_core glfw OpenGL::GL)
 endif()
