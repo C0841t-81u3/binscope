@@ -1,0 +1,8 @@
+build/
+build_gui/
+*.o
+*.obj
+*.exe
+.cache/
+.vscode/
+.idea/
