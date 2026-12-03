@@ -1,180 +1,138 @@
-// binscope — CLI static analyzer for ELF (full) and PE (basic) binaries
-// GUI frontend (Dear ImGui) is wired up in CMakeLists.txt behind -DBUILD_GUI=ON
-// but not yet implemented — this binary is the working CLI core.
+// binscope — CLI static analyzer for ELF32/64 and PE32/64 binaries
 
-#include <cstdint>
-#include <cstring>
-#include <fstream>
+#include "binscope/analyzer.hpp"
+
 #include <iomanip>
 #include <iostream>
+#include <stdexcept>
 #include <string>
 #include <vector>
 
 namespace {
 
-std::vector<uint8_t> readFile(const std::string& path) {
-    std::ifstream f(path, std::ios::binary);
-    if (!f) throw std::runtime_error("cannot open file: " + path);
-    return std::vector<uint8_t>((std::istreambuf_iterator<char>(f)),
-                                std::istreambuf_iterator<char>());
-}
+void printInfo(const binscope::BinaryAnalysis& a) {
+    std::cout << "Format        : " << a.formatName << "\n";
+    std::cout << "Endianness    : " << a.endianness << "\n";
+    std::cout << "Type          : " << a.typeName << "\n";
+    std::cout << "Machine       : " << a.machineName << "\n";
+    if (!a.subsystem.empty()) std::cout << "Subsystem     : " << a.subsystem << "\n";
+    std::cout << "Entry point   : 0x" << std::hex << a.entryPoint << std::dec << "\n";
+    if (a.imageBase != 0) std::cout << "Image base    : 0x" << std::hex << a.imageBase << std::dec << "\n";
+    std::cout << "File size     : " << a.fileSize << " bytes\n";
+    std::cout << "File entropy  : " << std::fixed << std::setprecision(2) << a.overallEntropy
+              << (a.overallEntropy > 7.0 ? " [HIGH / POSSIBLY PACKED]" : "") << "\n";
+    std::cout.unsetf(std::ios::floatfield);
 
-template <typename T>
-T readLE(const std::vector<uint8_t>& d, size_t off) {
-    T v = 0;
-    for (size_t i = 0; i < sizeof(T); ++i) v |= (T)d[off + i] << (8 * i);
-    return v;
-}
+    for (const auto& w : a.warnings) std::cout << "Warning       : " << w << "\n";
 
-const char* elfMachineName(uint16_t m) {
-    switch (m) {
-        case 0x03: return "x86";
-        case 0x3E: return "x86-64";
-        case 0x28: return "ARM";
-        case 0xB7: return "AArch64";
-        case 0xF3: return "RISC-V";
-        default: return "unknown";
-    }
-}
-
-const char* elfTypeName(uint16_t t) {
-    switch (t) {
-        case 1: return "REL (relocatable)";
-        case 2: return "EXEC (executable)";
-        case 3: return "DYN (shared object / PIE)";
-        case 4: return "CORE (core dump)";
-        default: return "unknown";
-    }
-}
-
-void analyzeElf(const std::vector<uint8_t>& d) {
-    bool is64 = d[4] == 2;
-    std::cout << "Format        : ELF" << (is64 ? "64" : "32") << "\n";
-    std::cout << "Endianness    : " << (d[5] == 1 ? "little" : "big") << "\n";
-    uint16_t type = readLE<uint16_t>(d, 16);
-    uint16_t machine = readLE<uint16_t>(d, 18);
-    std::cout << "Type          : " << elfTypeName(type) << "\n";
-    std::cout << "Machine       : " << elfMachineName(machine) << "\n";
-
-    uint64_t entry, shoff, phoff;
-    uint16_t shentsize, shnum, shstrndx, phnum;
-    if (is64) {
-        entry = readLE<uint64_t>(d, 24);
-        phoff = readLE<uint64_t>(d, 32);
-        shoff = readLE<uint64_t>(d, 40);
-        phnum = readLE<uint16_t>(d, 56);
-        shentsize = readLE<uint16_t>(d, 58);
-        shnum = readLE<uint16_t>(d, 60);
-        shstrndx = readLE<uint16_t>(d, 62);
-    } else {
-        entry = readLE<uint32_t>(d, 24);
-        phoff = readLE<uint32_t>(d, 28);
-        shoff = readLE<uint32_t>(d, 32);
-        phnum = readLE<uint16_t>(d, 44);
-        shentsize = readLE<uint16_t>(d, 46);
-        shnum = readLE<uint16_t>(d, 48);
-        shstrndx = readLE<uint16_t>(d, 50);
-    }
-    std::cout << "Entry point   : 0x" << std::hex << entry << std::dec << "\n";
-    std::cout << "Program hdrs  : " << phnum << " (at 0x" << std::hex << phoff << std::dec << ")\n";
-    std::cout << "Section hdrs  : " << shnum << " (at 0x" << std::hex << shoff << std::dec << ")\n";
-
-    if (shnum == 0 || shoff + (size_t)shnum * shentsize > d.size()) return;
-
-    // Section header string table
-    size_t shstrOff;
-    if (is64) shstrOff = readLE<uint64_t>(d, shoff + (size_t)shstrndx * shentsize + 24);
-    else shstrOff = readLE<uint32_t>(d, shoff + (size_t)shstrndx * shentsize + 16);
-
-    std::cout << "\nSections:\n";
-    std::cout << std::left << std::setw(20) << "Name" << std::setw(12) << "Size"
-               << "Address\n";
-    for (uint16_t i = 0; i < shnum; ++i) {
-        size_t base = shoff + (size_t)i * shentsize;
-        uint32_t nameOff = readLE<uint32_t>(d, base);
-        uint64_t addr, size;
-        if (is64) {
-            addr = readLE<uint64_t>(d, base + 16);
-            size = readLE<uint64_t>(d, base + 32);
-        } else {
-            addr = readLE<uint32_t>(d, base + 12);
-            size = readLE<uint32_t>(d, base + 16);
-        }
-        std::string name;
-        for (size_t p = shstrOff + nameOff; p < d.size() && d[p]; ++p) name += (char)d[p];
-        std::cout << std::left << std::setw(20) << (name.empty() ? "(null)" : name)
-                   << std::setw(12) << size << "0x" << std::hex << addr << std::dec << "\n";
-    }
-}
-
-void analyzePe(const std::vector<uint8_t>& d) {
-    std::cout << "Format        : PE (DOS/Windows)\n";
-    uint16_t lastPage = readLE<uint16_t>(d, 2);
-    (void)lastPage;
-    uint32_t peOff = readLE<uint32_t>(d, 0x3C);
-    std::cout << "DOS stub      : " << peOff << " bytes before PE header\n";
-    if (peOff + 24 > d.size() || d[peOff] != 'P' || d[peOff + 1] != 'E') {
-        std::cout << "(PE header signature not found at expected offset — "
-                      "possibly packed/corrupted; full PE parsing is planned)\n";
-        return;
-    }
-    uint16_t machine = readLE<uint16_t>(d, peOff + 4);
-    uint16_t numSections = readLE<uint16_t>(d, peOff + 6);
-    uint16_t optHeaderSize = readLE<uint16_t>(d, peOff + 20);
-    std::cout << "Machine       : 0x" << std::hex << machine << std::dec
-               << (machine == 0x8664 ? " (x86-64)" : machine == 0x14c ? " (x86)" : "") << "\n";
-    std::cout << "Sections      : " << numSections << "\n";
-    std::cout << "OptHeaderSize : " << optHeaderSize << " bytes\n";
-    std::cout << "\n(Deep PE section/import table parsing is a planned follow-up — "
-                  "this build confirms format + machine + section count.)\n";
-}
-
-void printStrings(const std::vector<uint8_t>& d, size_t minLen) {
-    std::string cur;
-    for (uint8_t c : d) {
-        if (std::isprint(c)) {
-            cur += (char)c;
-        } else {
-            if (cur.size() >= minLen) std::cout << cur << "\n";
-            cur.clear();
+    if (!a.programHeaders.empty()) {
+        std::cout << "\nProgram Headers (" << a.programHeaders.size() << "):\n";
+        std::cout << std::left << std::setw(14) << "Type" << std::setw(6) << "Flags"
+                  << std::setw(14) << "Offset" << std::setw(14) << "VirtAddr"
+                  << std::setw(12) << "FileSz" << "MemSz\n";
+        for (const auto& ph : a.programHeaders) {
+            std::cout << std::left << std::setw(14) << ph.type << std::setw(6) << ph.flags
+                      << "0x" << std::hex << std::setw(12) << ph.offset
+                      << "0x" << std::setw(12) << ph.vaddr << std::dec
+                      << std::setw(12) << ph.filesz << ph.memsz << "\n";
         }
     }
-    if (cur.size() >= minLen) std::cout << cur << "\n";
+
+    if (!a.sections.empty()) {
+        std::cout << "\nSections (" << a.sections.size() << "):\n";
+        std::cout << std::left << std::setw(20) << "Name" << std::setw(12) << "Type"
+                  << std::setw(6) << "Flags" << std::setw(12) << "RawSize"
+                  << std::setw(14) << "VirtAddr" << "Entropy\n";
+        for (const auto& s : a.sections) {
+            std::cout << std::left << std::setw(20) << s.name << std::setw(12) << s.type
+                      << std::setw(6) << s.flags << std::setw(12) << s.rawSize
+                      << "0x" << std::hex << std::setw(12) << s.virtualAddress << std::dec
+                      << std::fixed << std::setprecision(2) << s.entropy
+                      << (s.entropy > 7.0 ? " [PACKED?]" : "") << "\n";
+            std::cout.unsetf(std::ios::floatfield);
+        }
+    }
+
+    if (!a.imports.empty()) {
+        std::cout << "\nPE Imports (" << a.imports.size() << " DLLs):\n";
+        for (const auto& imp : a.imports) {
+            std::cout << "  " << imp.dllName << " (" << imp.functions.size() << " functions)\n";
+            for (const auto& fn : imp.functions) std::cout << "    - " << fn << "\n";
+        }
+    }
+
+    if (!a.exports.empty()) {
+        std::cout << "\nPE Exports (" << a.exports.size() << "):\n";
+        for (const auto& exp : a.exports) {
+            std::cout << "  [" << exp.ordinal << "] " << exp.name
+                      << " @ 0x" << std::hex << exp.rva << std::dec << "\n";
+        }
+    }
+
+    if (!a.symbols.empty()) {
+        std::cout << "\nSymbols (" << a.symbols.size() << " total, showing first 25):\n";
+        size_t limit = std::min<size_t>(a.symbols.size(), 25);
+        for (size_t i = 0; i < limit; ++i) {
+            const auto& sym = a.symbols[i];
+            std::cout << "  0x" << std::hex << std::setw(12) << std::setfill('0') << sym.address
+                      << std::dec << std::setfill(' ') << "  " << std::left << std::setw(8) << sym.bind
+                      << std::setw(8) << sym.type << sym.name << "\n";
+        }
+    }
+}
+
+void printEntropy(const binscope::BinaryAnalysis& a) {
+    std::cout << "Overall file entropy: " << std::fixed << std::setprecision(3) << a.overallEntropy << " / 8.000\n\n";
+    for (const auto& s : a.sections) {
+        int bars = static_cast<int>(s.entropy * 4.0);
+        std::string bar(static_cast<size_t>(std::max(0, bars)), '#');
+        std::cout << std::left << std::setw(20) << s.name << " "
+                  << std::setw(6) << std::fixed << std::setprecision(2) << s.entropy << "  ["
+                  << std::setw(32) << bar << "]" << (s.entropy > 7.0 ? " PACKED?" : "") << "\n";
+    }
 }
 
 void printUsage() {
     std::cout << "binscope — ELF/PE static analyzer\n\n"
-                  "Usage:\n"
-                  "  binscope info <file>\n"
-                  "  binscope strings <file> [--min N]\n";
+                 "Usage:\n"
+                 "  binscope info <file>              ELF/PE headers, sections, imports/exports, symbols\n"
+                 "  binscope entropy <file>           Per-section Shannon entropy bar chart\n"
+                 "  binscope strings <file> [--min N] Printable ASCII strings (default min 4)\n";
 }
 
 }  // namespace
 
 int main(int argc, char** argv) {
     std::vector<std::string> args(argv + 1, argv + argc);
-    if (args.size() < 2) {
+    if (args.empty() || args[0] == "--help" || args[0] == "-h" || args.size() < 2) {
         printUsage();
-        return 1;
+        return (args.empty() || (args[0] != "--help" && args[0] != "-h")) ? 1 : 0;
     }
-    try {
-        auto data = readFile(args[1]);
-        if (data.size() < 64) throw std::runtime_error("file too small to be a PE/ELF binary");
 
+    try {
+        auto data = binscope::readFile(args[1]);
         if (args[0] == "info") {
-            if (data[0] == 0x7F && data[1] == 'E' && data[2] == 'L' && data[3] == 'F') {
-                analyzeElf(data);
-            } else if (data[0] == 'M' && data[1] == 'Z') {
-                analyzePe(data);
-            } else {
-                std::cout << "Unrecognized format (not ELF or PE/MZ)\n";
+            auto analysis = binscope::analyzeBinary(data);
+            if (analysis.format == binscope::BinaryFormat::Unknown && analysis.warnings.empty()) {
+                std::cerr << "Unrecognized format (not ELF or PE/MZ)\n";
                 return 1;
             }
+            printInfo(analysis);
+        } else if (args[0] == "entropy") {
+            auto analysis = binscope::analyzeBinary(data);
+            printEntropy(analysis);
         } else if (args[0] == "strings") {
             size_t minLen = 4;
-            for (size_t i = 2; i + 1 < args.size(); ++i)
-                if (args[i] == "--min") minLen = std::stoul(args[i + 1]);
-            printStrings(data, minLen);
+            for (size_t i = 2; i + 1 < args.size(); ++i) {
+                if (args[i] == "--min") {
+                    long parsed = std::stol(args[i + 1]);
+                    if (parsed < 1) throw std::runtime_error("--min must be >= 1");
+                    minLen = static_cast<size_t>(parsed);
+                }
+            }
+            for (const auto& s : binscope::extractStrings(data, minLen)) {
+                std::cout << s << "\n";
+            }
         } else {
             printUsage();
             return 1;
